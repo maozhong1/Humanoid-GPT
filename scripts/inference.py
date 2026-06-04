@@ -298,6 +298,10 @@ def main(args: InferenceArgs):
         logging.info(f"Average Root Vel Error: {avg_root_vel:.3f} mm/s (Max: {avg_max_root_vel:.3f} mm/s)")
         logging.info(f"Average Root Yaw Error: {avg_root_yaw:.6f} rad (Max: {avg_max_root_yaw:.6f} rad)")
 
+    # Print inference latency stats if available
+    if hasattr(policy, "print_latency_stats"):
+        policy.print_latency_stats()
+
     if args.video_path is not None:
         images_to_video(
             buf_images,

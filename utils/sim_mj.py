@@ -61,6 +61,11 @@ class MJSim(BaseSim):
 
         if not self.headless:
             self.viewer = mujoco.viewer.launch_passive(self.mj_model, mj_data)
+            # Camera tracks the robot pelvis body
+            self.viewer.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
+            self.viewer.cam.trackbodyid = self.mj_model.body("pelvis").id
+            self.viewer.cam.distance = 3.0
+            self.viewer.cam.elevation = -20.0
         return State(mj_data=mj_data)
 
     def reset(self, state: State, sim_ids=None) -> State:

@@ -61,7 +61,10 @@ cd Humanoid-GPT
 conda create -n h-gpt python=3.12 -y
 conda activate h-gpt
 
-pip install -e ".[cuda]"     # or ".[cpu]" on MacOS, or "." for real robot deploy-only
+pip install -e ".[cuda]"     # GPU (Linux with CUDA)
+pip install -e ".[cpu]"      # MacOS
+pip install -e ".[openvino]" # Intel CPU/NPU via OpenVINO
+pip install -e "."           # deploy-only (no JAX GPU / Gradio)
 ```
 
 On MacOS, use `mjpython` instead of `python` for the MuJoCo viewer (e.g. `mjpython -m scripts.app`).
@@ -87,6 +90,12 @@ python -m scripts.app
 
 # Track a single motion / a folder of motions
 python -m scripts.inference --load_path storage/ckpts/pns_wo_priv216.onnx --mocap_path storage/test
+
+# Run with OpenVINO backend (CPU or NPU)
+python -m scripts.inference --load_path storage/ckpts/pns_wo_priv216.onnx \
+    --mocap_path storage/test --device openvino:CPU --convert
+python -m scripts.inference --load_path storage/ckpts/pns_wo_priv216.onnx \
+    --mocap_path storage/test --device openvino:NPU --convert
 
 # Parallel evaluation over a folder of trajectories
 python -m scripts.eval_parallel --load_path storage/ckpts/pns_wo_priv216.onnx \

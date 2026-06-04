@@ -1,3 +1,5 @@
+import time
+
 import numpy as np
 import onnxruntime as rt
 from pathlib import Path
@@ -233,11 +235,174 @@ class Transformer_Policy_TensorRT(MLP_Policy_TensorRT):
     pass
 
 
+###############################################################################
+# OpenVINO Backend
+# Usage: --device openvino:CPU  or  --device openvino:NPU
+###############################################################################
+
+
+def _is_openvino_device(device: str) -> bool:
+    """Check if device string requests OpenVINO backend."""
+    return device.lower().startswith("openvino")
+
+
+def _parse_openvino_device(device: str) -> str:
+    """Parse 'openvino:NPU' -> 'NPU', 'openvino:CPU' -> 'CPU', 'openvino' -> 'CPU'."""
+    parts = device.split(":", 1)
+    if len(parts) == 2:
+        return parts[1].upper()
+    return "CPU"
+
+
+class _OpenVINOFastInfer:
+    """Mixin providing a pre-allocated InferRequest fast path for OpenVINO.
+
+    Mirrors the _ONNXFastInfer interface so that G1TrackInferFn can use the
+    same bind_input_buffer / infer_bound protocol.
+    """
+
+    _compiled_model = None  # set by subclass
+    _infer_request = None
+
+    def _post_init(self) -> None:
+        self._inp_name = "obs"
+        self._out_name = "continuous_actions"
+        self._obs_buf: np.ndarray | None = None
+        self._out_buf: np.ndarray | None = None
+
+    def bind_input_buffer(self, obs_shape: tuple[int, ...]) -> np.ndarray:
+        """Allocate persistent input/output buffers bound to the InferRequest."""
+        import openvino as ov
+
+        self._obs_buf = np.zeros(obs_shape, dtype=np.float32)
+        # Pre-create output buffer; shape is (batch, 29)
+        out_shape = (obs_shape[0], 29)
+        self._out_buf = np.zeros(out_shape, dtype=np.float32)
+
+        # Create a dedicated infer request with shared tensors
+        self._infer_request = self._compiled_model.create_infer_request()
+        input_tensor = ov.Tensor(self._obs_buf)
+        self._infer_request.set_input_tensor(input_tensor)
+        output_tensor = ov.Tensor(self._out_buf)
+        self._infer_request.set_output_tensor(0, output_tensor)
+        return self._obs_buf
+
+    def infer_bound(self) -> np.ndarray:
+        """Run inference using pre-bound tensors (zero-copy on input/output)."""
+        self._infer_request.infer()
+        return self._out_buf
+
+
+class OpenVINO_Policy(_OpenVINOFastInfer):
+    """OpenVINO inference backend for MLP/Transformer policies.
+
+    Loads an ONNX model directly via OpenVINO and compiles to the target device
+    (CPU or NPU). Supports the same infer() / bind_input_buffer() / infer_bound()
+    interface as the ONNX Runtime policies.
+    """
+
+    def __init__(self, config, ov_device: str = "CPU"):
+        import openvino as ov
+
+        core = ov.Core()
+        model = core.read_model(config.load_path)
+
+        # Set static batch=1 shape for NPU compatibility
+        input_shape = model.input(0).partial_shape
+        if input_shape.is_dynamic:
+            # Replace dynamic batch with 1
+            static_shape = [1] + [d.get_length() for d in input_shape[1:]]
+            model.reshape({model.input(0): static_shape})
+
+        # Device-specific performance hints
+        ov_config = {"PERFORMANCE_HINT": "LATENCY"}
+        if ov_device == "CPU":
+            ov_config["INFERENCE_NUM_THREADS"] = "1"
+        elif ov_device == "NPU":
+            ov_config["NPU_TURBO"] = "YES"
+
+        self._compiled_model = core.compile_model(model, ov_device, ov_config)
+        self._ov_device = ov_device
+
+        print(
+            f"[OpenVINO] Loaded {config.load_path}  "
+            f"device={ov_device}  "
+            f"input={model.input(0).shape}  "
+            f"output={model.output(0).shape}"
+        )
+
+        self._post_init()
+        self._latencies: list[float] = []
+        self._last_report_time: float = time.perf_counter()
+        self._report_interval: float = 10.0  # seconds
+
+        # Warmup
+        self._default_request = self._compiled_model.create_infer_request()
+        dummy = np.zeros([1, model.input(0).shape[1]], dtype=np.float32)
+        for _ in range(20):
+            self._default_request.infer({self._inp_name: dummy})
+        print(f"[OpenVINO] Warmup (20 iters) done.")
+
+    def infer(self, obs: np.ndarray) -> np.ndarray:
+        """Standard inference path (allocates output each call)."""
+        t0 = time.perf_counter()
+        self._default_request.infer({self._inp_name: obs})
+        dt = (time.perf_counter() - t0) * 1000.0  # ms
+        self._latencies.append(dt)
+        now = time.perf_counter()
+        if now - self._last_report_time >= self._report_interval:
+            self._last_report_time = now
+            self.print_latency_stats()
+        return self._default_request.get_output_tensor(0).data.copy()
+
+    def get_latency_stats(self) -> dict:
+        """Return latency statistics in milliseconds."""
+        if not self._latencies:
+            return {}
+        arr = np.array(self._latencies)
+        return {
+            "count": len(arr),
+            "last_ms": arr[-1],
+            "min_ms": float(arr.min()),
+            "max_ms": float(arr.max()),
+            "mean_ms": float(arr.mean()),
+            "p99_ms": float(np.percentile(arr, 99)),
+        }
+
+    def print_latency_stats(self) -> None:
+        """Print inference latency summary."""
+        stats = self.get_latency_stats()
+        if not stats:
+            return
+        print(
+            f"[OpenVINO] Inference latency ({stats['count']} calls): "
+            f"mean={stats['mean_ms']:.3f} ms, "
+            f"min={stats['min_ms']:.3f} ms, "
+            f"max={stats['max_ms']:.3f} ms, "
+            f"p99={stats['p99_ms']:.3f} ms, "
+            f"last={stats['last_ms']:.3f} ms"
+        )
+
+
+class OpenVINO_Transformer_Policy(OpenVINO_Policy):
+    """Transformer variant — same obs→continuous_actions contract, different shape."""
+    pass
+
+
 def get_policy_onnx(
     args,
     use_trt: bool = False,
     strict_trt: bool = False,
 ):
+    device = getattr(args, "device", "cpu")
+
+    # Route to OpenVINO backend if device is "openvino:CPU" or "openvino:NPU"
+    if _is_openvino_device(device):
+        ov_device = _parse_openvino_device(device)
+        if args.policy_type == "transformer":
+            return OpenVINO_Transformer_Policy(args, ov_device=ov_device)
+        return OpenVINO_Policy(args, ov_device=ov_device)
+
     if args.policy_type == "mlp":
         if use_trt:
             return MLP_Policy_TensorRT(args, strict_trt=strict_trt)

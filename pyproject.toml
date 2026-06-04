@@ -29,6 +29,11 @@ cpu = [
     "scikit-learn", "pandas", "matplotlib",
     "gradio==6.11.0", "ipdb", "httpx[socks]", "PyOpenGL-accelerate",
 ]
+openvino = [
+    "openvino>=2024.0",
+    "scikit-learn", "pandas", "matplotlib",
+    "gradio==6.11.0", "ipdb", "httpx[socks]", "PyOpenGL-accelerate",
+]
 
 [tool.setuptools]
 packages = ["scripts", "tracking", "utils", "deploy", "projects"]

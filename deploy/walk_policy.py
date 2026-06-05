@@ -1,4 +1,6 @@
-"""Walk policy: ONNX locomotion controller with gait-phase clock."""
+"""Walk policy: ONNX/OpenVINO locomotion controller with gait-phase clock."""
+
+import time
 
 import numpy as np
 import onnxruntime as rt
@@ -17,8 +19,101 @@ def _quat2gvec(quat_wxyz: np.ndarray) -> np.ndarray:
     return np.array([gx, gy, gz], dtype=np.float32)
 
 
+def _is_openvino_device(device: str) -> bool:
+    return device.lower().startswith("openvino")
+
+
+def _parse_openvino_device(device: str) -> str:
+    parts = device.split(":", 1)
+    if len(parts) == 2:
+        return parts[1].upper()
+    return "CPU"
+
+
+class _ORTBackend:
+    """ONNX Runtime backend wrapper."""
+
+    def __init__(self, onnx_path: str, device: str):
+        available = rt.get_available_providers()
+        providers = []
+        if "cuda" in device.lower() and "CUDAExecutionProvider" in available:
+            providers.append("CUDAExecutionProvider")
+        providers.append("CPUExecutionProvider")
+        self._session = rt.InferenceSession(onnx_path, providers=providers)
+        self._tag = f"[ORT-{providers[0]}]"
+        print(f"{self._tag} Walk policy loaded: {onnx_path}")
+
+    def infer(self, obs: np.ndarray) -> np.ndarray:
+        return self._session.run(["continuous_actions"], {"obs": obs})[0]
+
+    @property
+    def tag(self) -> str:
+        return self._tag
+
+
+class _OpenVINOBackend:
+    """OpenVINO backend wrapper."""
+
+    def __init__(self, onnx_path: str, ov_device: str = "CPU", npu_turbo: bool = True):
+        import os
+
+        import openvino as ov
+
+        core = ov.Core()
+        model = core.read_model(onnx_path)
+
+        # Static batch=1 for NPU compatibility
+        input_shape = model.input(0).partial_shape
+        if input_shape.is_dynamic:
+            static_shape = [1] + [d.get_length() for d in input_shape[1:]]
+            model.reshape({model.input(0): static_shape})
+
+        ov_config = {"PERFORMANCE_HINT": "LATENCY"}
+        if ov_device == "CPU":
+            ov_config["INFERENCE_NUM_THREADS"] = "1"
+        elif ov_device == "NPU":
+            # HGPT_NPU_TURBO=0 disables turbo (workaround for L0 fence errors)
+            if npu_turbo and os.environ.get("HGPT_NPU_TURBO", "1") != "0":
+                ov_config["NPU_TURBO"] = "YES"
+
+        self._compiled_model = core.compile_model(model, ov_device, ov_config)
+        self._inp_name = "obs"
+        self._tag = f"[OpenVINO-{ov_device}]"
+
+        turbo_state = ov_config.get("NPU_TURBO", "OFF")
+        print(
+            f"{self._tag} Walk policy loaded: {onnx_path}  "
+            f"input={model.input(0).shape}  "
+            f"output={model.output(0).shape}  "
+            f"NPU_TURBO={turbo_state}"
+        )
+
+        self._infer_request = self._compiled_model.create_infer_request()
+
+        # Warmup
+        dummy = np.zeros([1, model.input(0).shape[1]], dtype=np.float32)
+        for _ in range(20):
+            self._infer_request.infer({self._inp_name: dummy})
+        print(f"{self._tag} Warmup (20 iters) done.")
+
+    def infer(self, obs: np.ndarray) -> np.ndarray:
+        self._infer_request.infer({self._inp_name: obs})
+        return self._infer_request.get_output_tensor(0).data.copy()
+
+    @property
+    def tag(self) -> str:
+        return self._tag
+
+
 class WalkPolicy:
-    """ONNX walk policy with 12-DoF lower-body action and gait phase clock."""
+    """Walk policy with 12-DoF lower-body action and gait phase clock.
+
+    Supports ONNX Runtime (CPU/CUDA) and OpenVINO (CPU/NPU) backends via
+    the ``device`` argument:
+
+      - "cpu" / "cuda:0": ONNX Runtime
+      - "openvino:CPU" / "openvino:NPU": OpenVINO
+    """
 
     def __init__(
         self,
@@ -27,6 +122,7 @@ class WalkPolicy:
         action_scale: float = 0.5,
         infer_dt: float = 0.02,
         gait_freq: float = 1.2,
+        device: str = "cpu",
     ):
         self.infer_dt = infer_dt
         self.action_dim = action_dim
@@ -56,14 +152,16 @@ class WalkPolicy:
         self._last_has_vel = 0
         self._last_action = np.zeros(action_dim, dtype=np.float32)
 
-        available = rt.get_available_providers()
-        providers = []
-        if "CUDAExecutionProvider" in available:
-            providers.append("CUDAExecutionProvider")
-        providers.append("CPUExecutionProvider")
-        self.infer_fn = rt.InferenceSession(
-            onnx_path, providers=providers
-        )
+        # Select backend
+        if _is_openvino_device(device):
+            self._backend = _OpenVINOBackend(onnx_path, _parse_openvino_device(device))
+        else:
+            self._backend = _ORTBackend(onnx_path, device)
+
+        # Latency tracking
+        self._latencies: list[float] = []
+        self._last_report_time: float = time.perf_counter()
+        self._report_interval: float = 10.0  # seconds
 
     @property
     def default_qpos(self):
@@ -83,9 +181,15 @@ class WalkPolicy:
             motor_targets: (29,) full joint targets
         """
         nn_obs = self._get_obs(root_quat, root_gyro, joint_qpos, joint_qvel, cmd_vel)
-        nn_action = self.infer_fn.run(
-            ["continuous_actions"], {"obs": nn_obs}
-        )[0]
+
+        t0 = time.perf_counter()
+        nn_action = self._backend.infer(nn_obs)
+        dt = (time.perf_counter() - t0) * 1000.0  # ms
+        self._latencies.append(dt)
+        now = time.perf_counter()
+        if now - self._last_report_time >= self._report_interval:
+            self._last_report_time = now
+            self.print_latency_stats()
 
         motor_targets = self._default_qpos.copy()
         motor_targets[self._actuator_ids] = (
@@ -96,6 +200,34 @@ class WalkPolicy:
         self._update_phase(cmd_vel)
         self._step_ctr += 1
         return motor_targets
+
+    def get_latency_stats(self) -> dict:
+        """Return latency statistics in milliseconds."""
+        if not self._latencies:
+            return {}
+        arr = np.array(self._latencies)
+        return {
+            "count": len(arr),
+            "last_ms": arr[-1],
+            "min_ms": float(arr.min()),
+            "max_ms": float(arr.max()),
+            "mean_ms": float(arr.mean()),
+            "p99_ms": float(np.percentile(arr, 99)),
+        }
+
+    def print_latency_stats(self) -> None:
+        """Print inference latency summary."""
+        stats = self.get_latency_stats()
+        if not stats:
+            return
+        print(
+            f"{self._backend.tag} Walk inference latency ({stats['count']} calls): "
+            f"mean={stats['mean_ms']:.3f} ms, "
+            f"min={stats['min_ms']:.3f} ms, "
+            f"max={stats['max_ms']:.3f} ms, "
+            f"p99={stats['p99_ms']:.3f} ms, "
+            f"last={stats['last_ms']:.3f} ms"
+        )
 
     def _get_obs(self, root_quat, root_gyro, joint_qpos, joint_qvel, cmd_vel):
         gvec = _quat2gvec(root_quat)

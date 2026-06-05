@@ -376,11 +376,12 @@ def run_sim(args: "DeployArgs"):
     policy_args = PolicyArgs(
         load_path=args.onnx_track,
         policy_type=args.policy_type,
+        device=args.device,
     )
     track_policy = get_policy_onnx(policy_args)
 
     # Load walk policy
-    walk_policy = WalkPolicy(args.onnx_walk)
+    walk_policy = WalkPolicy(args.onnx_walk, device=args.device)
 
     # Load offline reference motions
     convert_model = mujoco.MjModel.from_xml_path(args.convert_xml_path)
@@ -612,7 +613,7 @@ def run_real(args: "DeployArgs"):
         load_path=args.onnx_track, policy_type=args.policy_type,
     )
     track_policy = get_policy_onnx(policy_args, use_trt=True, strict_trt=True)
-    walk_policy = WalkPolicy(args.onnx_walk)
+    walk_policy = WalkPolicy(args.onnx_walk, device=args.device)
 
     # Offline motions
     convert_model = mujoco.MjModel.from_xml_path(args.convert_xml_path)
@@ -780,6 +781,7 @@ class DeployArgs:
     track_dir: str = "storage/test"
     onnx_track: str = "storage/ckpts/pns_wo_priv216.onnx"
     policy_type: str = "mlp"
+    device: str = "cpu"
     convert_xml_path: str = str(consts.TRACK_XML)
     real: bool = False
     debug: bool = False

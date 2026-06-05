@@ -315,20 +315,25 @@ class OpenVINO_Policy(_OpenVINOFastInfer):
             model.reshape({model.input(0): static_shape})
 
         # Device-specific performance hints
+        import os
         ov_config = {"PERFORMANCE_HINT": "LATENCY"}
         if ov_device == "CPU":
             ov_config["INFERENCE_NUM_THREADS"] = "1"
         elif ov_device == "NPU":
-            ov_config["NPU_TURBO"] = "YES"
+            # HGPT_NPU_TURBO=0 disables turbo (workaround for L0 fence errors)
+            if os.environ.get("HGPT_NPU_TURBO", "1") != "0":
+                ov_config["NPU_TURBO"] = "YES"
 
         self._compiled_model = core.compile_model(model, ov_device, ov_config)
         self._ov_device = ov_device
 
+        turbo_state = ov_config.get("NPU_TURBO", "OFF")
         print(
             f"[OpenVINO] Loaded {config.load_path}  "
             f"device={ov_device}  "
             f"input={model.input(0).shape}  "
-            f"output={model.output(0).shape}"
+            f"output={model.output(0).shape}  "
+            f"NPU_TURBO={turbo_state}"
         )
 
         self._post_init()

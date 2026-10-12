@@ -60,8 +60,18 @@ def _load_npz_with_qpos(file_path: Path) -> dict:
                 [data["root_pos"], data["root_rot"], data["dof_pos"]], axis=1
             )
         elif {"joint_pos", "body_pos_w", "body_quat_w"} <= data.keys():
+            # Some exports (e.g. sonic_vla) prepend a world-origin placeholder
+            # body at index 0 (all-zero position). The floating-base root is
+            # then body index 1. Detect and skip it so the root is the pelvis,
+            # not the world origin (otherwise the robot spawns in the floor).
+            root_idx = 1 if np.allclose(data["body_pos_w"][:, 0, :], 0.0) else 0
             data["qpos"] = np.concatenate(
-                [data["body_pos_w"][:,0,:], data["body_quat_w"][:,0,:], data["joint_pos"]], axis=1
+                [
+                    data["body_pos_w"][:, root_idx, :],
+                    data["body_quat_w"][:, root_idx, :],
+                    data["joint_pos"],
+                ],
+                axis=1,
             )
     if "qpos" not in data:
         raise ValueError(f"{file_path} missing qpos (or root_pos/root_rot/dof_pos) field, cannot convert.")
